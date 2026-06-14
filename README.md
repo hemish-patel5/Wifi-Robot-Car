@@ -7,7 +7,7 @@ A Wi-Fi controlled robot car built with an ESP32 and a React web app. Control th
 ## Demo
 
 Controller UI:
-<img width="441" height="1172" alt="95e775c0-f247-4958-9ff0-6d8cc9968737" src="https://github.com/user-attachments/assets/cb12f896-d351-4777-ae71-dac0d690596e" />
+<img width="441" height="1072" alt="95e775c0-f247-4958-9ff0-6d8cc9968737" src="https://github.com/user-attachments/assets/cb12f896-d351-4777-ae71-dac0d690596e" />
 
 ---
 
