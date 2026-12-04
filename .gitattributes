@@ -1,0 +1,5 @@
+# Omit the legacy web build from GitHub language statistics.
+/data/** linguist-generated=true
+
+# These headers contain C++.
+/include/*.h linguist-language=C++
