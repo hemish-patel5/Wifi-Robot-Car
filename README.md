@@ -7,22 +7,20 @@ and stops both motors after 250 ms without a fresh command.
 
 ## Firmware
 
-The PlatformIO project is in [firmware/](firmware/). Build and flash it from
-the repository root:
+Build and flash the PlatformIO project from the repository root.
 
 ```sh
-cd firmware
 pio run -e esp32dev
 pio run -e esp32dev -t upload
 pio device monitor -b 115200
 ```
 
 Set the hotspot password with `controlApPassword` in
-[firmware/src/main.cpp](firmware/src/main.cpp) before flashing.
+[src/main.cpp](src/main.cpp) before flashing.
 
 ## Android controller
 
-The [Android app plan](firmware/codex/APP_PLAN.txt) covers the UDP command
+The [Android app plan](codex/APP_PLAN.txt) covers the UDP command
 format, session handshake, and steps to build and test the Kotlin Multiplatform
 controller. It includes the hardware setup and a wheels-lifted bench test.
 

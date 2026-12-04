@@ -10,8 +10,8 @@ host tests. Android owns the screen, Wi-Fi connection, UDP socket and lifecycle.
 An iOS app or transport can be added separately.
 
 Use firmware commit 31b01ff as the protocol baseline. From the repository root,
-the authoritative files are firmware/include/ControlSession.h and
-firmware/src/main.cpp. firmware/codex/Skill.txt records the original requirements.
+the authoritative files are include/ControlSession.h and
+src/main.cpp. codex/Skill.txt records the original requirements.
 The current firmware provides movement over direct UDP. The older web controller
 and ultrasonic polling are disabled. The app needs no web server, Bluetooth,
 cloud service, discovery or telemetry.
@@ -28,7 +28,7 @@ cloud service, discovery or telemetry.
   Serial monitor   115200 baud
 
 The user can change the hotspot passphrase in controlApPassword in
-firmware/src/main.cpp and reflash. Let the user enter the actual passphrase in
+src/main.cpp and reflash. Let the user enter the actual passphrase in
 the app's connection flow. Avoid logging credentials.
 
 Positive throttle drives forward and negative throttle drives backward. A
@@ -40,7 +40,7 @@ A DRIVE with both axes zero also stops, but use the STOP opcode for idle and
 release. A four-way hold-to-move D-pad matches this behavior directly. A future
 joystick would still pivot on nonzero steering under this firmware.
 
-From firmware/:
+From the repository root:
 
   pio run -e esp32dev
   pio run -e esp32dev -t upload
@@ -49,7 +49,7 @@ From firmware/:
 If the system pio launcher is broken, use the PlatformIO Core installed by the
 IDE, or ~/.platformio/penv/bin/pio on the original development machine. The
 firmware build was verified with Arduino-ESP32 3.3.9. The installed image belongs
-at firmware/.pio/build/esp32dev/firmware.bin after compilation. Upload the app
+at .pio/build/esp32dev/firmware.bin after compilation. Upload the app
 firmware target, without a filesystem upload. Serial reports the UDP endpoint,
 session establishment and timeout. Motors initialize stopped and stay stopped
 if PWM, access point or UDP binding fails.
@@ -326,7 +326,7 @@ outside source control. The Android project and APK are future deliverables.
 
 8. Acceptance tests and bench checks
 
-Firmware host suite from firmware/:
+Firmware host suite from the repository root:
 
   c++ -std=c++11 -Wall -Wextra -Werror -Iinclude test/host/control_session.cpp \
       -o /tmp/robot-car-control-test
