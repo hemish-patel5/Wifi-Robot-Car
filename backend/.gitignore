@@ -19,3 +19,5 @@ Thumbs.db
 backend/include/secrets.h
 .env
 .env.local
+
+compile_commands.json

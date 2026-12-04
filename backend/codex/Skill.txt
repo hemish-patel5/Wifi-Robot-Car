@@ -1,0 +1,58 @@
+Modify my existing ESP32 robot car firmware to support a movement-only controller from an Android tablet. The tablet will join the ESP32’s own Wi-Fi hotspot and send UDP packets directly to it. Implement and verify the firmware changes in the repository. The Android app will be built separately from the protocol below.
+
+1. Inspect the existing firmware
+
+Identify the ESP32 board, framework, build configuration, motor driver, pin assignments, PWM setup, and existing motor-control functions. Reuse the existing motor layer, including motor polarity, speed limits, steering behavior, and stop behavior. Do not guess pin assignments or replace working motor logic. If the repository does not establish a hardware detail needed to drive the motors, surface that specific blocker.
+
+Make the new controller movement-only. Ensure a legacy controller, if present, cannot issue competing motor commands while UDP control is active.
+
+2. Configure direct Wi-Fi and UDP
+
+- Start a password-protected Wi-Fi access point named RobotCar.
+- Configure the ESP32 at 192.168.4.1/24 and listen on UDP port 4210.
+- Use the networking API supported by the project’s installed ESP32 framework. Keep the AP password configurable using the repo’s existing configuration pattern.
+- Initialize motors in their stopped state before starting Wi-Fi. Keep them stopped if AP setup or the UDP bind fails.
+- Keep networking non-blocking with respect to the motor timeout. Limit how many packets are handled per loop pass so a busy UDP receive queue cannot postpone a stop.
+
+3. Implement this exact 12-byte packet format
+
+Use the same fixed layout for movement and connection messages:
+
+  Offset  Size  Field
+  0       1     Protocol version, always 1
+  1       1     Opcode
+  2       4     Session ID, unsigned 32-bit, big-endian
+  6       4     Sequence number or handshake nonce, unsigned 32-bit, big-endian
+  10      1     Throttle, signed 8-bit, -100 to +100
+  11      1     Steering, signed 8-bit, -100 to +100
+
+Opcodes:
+  0 = STOP
+  1 = DRIVE
+  2 = HELLO
+  3 = CHALLENGE
+  4 = ARM
+  5 = ARMED
+
+Positive throttle means forward. Positive steering means right. Zero is neutral. STOP and all handshake messages must use zero for both axes. Decode bytes explicitly and reject wrong lengths, unsupported versions, invalid opcodes, and out-of-range axis values. Do not deserialize by casting the UDP buffer to a C/C++ struct.
+
+4. Establish one controller session at a time
+
+- The tablet uses one UDP socket for the handshake and movement packets. It sends HELLO with session ID 0 and a randomly chosen handshake nonce in bytes 6–9.
+- If there is no active session, generate a fresh nonzero session ID and reply with CHALLENGE, echoing the nonce. Store the pending session for that sender’s IP and port and expire it after 2 seconds. A repeated HELLO for the same pending sender and nonce should return the same challenge.
+- Accept ARM only if the sender, session ID, and nonce match the pending challenge. Reply with ARMED using the same ID and nonce. Leave the motors stopped and start the command timeout. Retried ARM packets for the active session can get another ARMED response, but must never restart movement, reset sequence tracking, or extend the timeout.
+- Ignore other controllers while a session is active. Accept STOP and DRIVE only from the active IP and port with the matching session ID.
+- The first movement sequence number is 1. Require the first movement packet to be STOP. After that, accept only strictly newer sequence numbers using wrap-aware unsigned comparison. The tablet will require a new user press before sending DRIVE after connecting.
+
+5. Apply movement and fail safe
+
+- The tablet will send the latest full control state every 20 ms while connected, including neutral STOP packets while idle. It will send immediately on press and release, without waiting for the next periodic update.
+- Apply the newest valid command promptly. Do not replay a backlog of old joystick positions. STOP must send both motors to the existing stop state as soon as it is accepted.
+- After 250 ms without a fresh, valid STOP or DRIVE packet, stop the motors and invalidate the session. Check the timeout before accepting more drive commands so a queued packet from an expired session cannot revive it. Malformed, duplicate, out-of-order, and wrong-session packets must never refresh the timer.
+- Use a monotonic, rollover-safe timer. Keep serial logging out of the per-packet path. Log the AP IP and port, session establishment, and timeout events.
+
+6. Verify and report
+
+Build using the repository’s existing toolchain. Verify packet decoding, sequence wraparound, duplicate and stale packet rejection, immediate STOP, and timeout behavior. If hardware is available, test with the wheels lifted: startup, forward/reverse/steering, release, tablet Wi-Fi loss, and reconnect without movement until a new press. If hardware is unavailable, clearly identify what was verified in software and what still needs a bench test.
+
+Return the files changed, the build result, and a short Android integration reference with the handshake flow and at least one exact hex example for a DRIVE packet and a STOP packet.
