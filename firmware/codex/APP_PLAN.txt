@@ -1,0 +1,383 @@
+ROBOTCAR ANDROID APP IMPLEMENTATION PLAN
+=======================================
+
+1. Scope and source of truth
+
+Build a Kotlin Multiplatform project with an Android tablet app and a shared
+controller library. The first deliverable is an installable Android APK. The
+shared module owns the wire format and session logic and also builds for JVM
+host tests. Android owns the screen, Wi-Fi connection, UDP socket and lifecycle.
+An iOS app or transport can be added separately.
+
+Use firmware commit 31b01ff as the protocol baseline. From the repository root,
+the authoritative files are firmware/include/ControlSession.h and
+firmware/src/main.cpp. firmware/codex/Skill.txt records the original requirements.
+The current firmware provides movement over direct UDP. The older web controller
+and ultrasonic polling are disabled. The app needs no web server, Bluetooth,
+cloud service, discovery or telemetry.
+
+2. Car setup and physical behavior
+
+  Hardware         ESP32 DevKitC, TB6612FNG dual motor driver
+  Build target     PlatformIO esp32dev, Arduino framework
+  PWM              5 kHz, 8-bit. Channel 0 for PWMA, channel 1 for PWMB
+  GPIO             PWMA 12, AIN1 27, AIN2 14, PWMB 33, BIN1 26, BIN2 25
+  Hotspot          RobotCar, WPA2 passphrase. Firmware default is password
+  Car address      192.168.4.1/24
+  UDP destination  192.168.4.1:4210
+  Serial monitor   115200 baud
+
+The user can change the hotspot passphrase in controlApPassword in
+firmware/src/main.cpp and reflash. Let the user enter the actual passphrase in
+the app's connection flow. Avoid logging credentials.
+
+Positive throttle drives forward and negative throttle drives backward. A
+nonzero steering value requests a pivot in that direction and takes precedence
+over throttle. Positive steering means right. Duty is abs(throttle) * 225 / 100
+for forward or reverse and abs(steering) * 200 / 100 for pivots, with integer
+truncation. STOP drives both PWM duties and all four direction outputs low.
+A DRIVE with both axes zero also stops, but use the STOP opcode for idle and
+release. A four-way hold-to-move D-pad matches this behavior directly. A future
+joystick would still pivot on nonzero steering under this firmware.
+
+From firmware/:
+
+  pio run -e esp32dev
+  pio run -e esp32dev -t upload
+  pio device monitor -b 115200
+
+If the system pio launcher is broken, use the PlatformIO Core installed by the
+IDE, or ~/.platformio/penv/bin/pio on the original development machine. The
+firmware build was verified with Arduino-ESP32 3.3.9. The installed image belongs
+at firmware/.pio/build/esp32dev/firmware.bin after compilation. Upload the app
+firmware target, without a filesystem upload. Serial reports the UDP endpoint,
+session establishment and timeout. Motors initialize stopped and stay stopped
+if PWM, access point or UDP binding fails.
+
+3. Wire format and command reference
+
+One UDP datagram contains exactly 12 bytes. Offset and size are in bytes.
+
+  Offset  Size  Field
+  0       1     Version. Always 0x01
+  1       1     Opcode. See table below
+  2       4     Session ID. Unsigned 32-bit, most significant byte first
+  6       4     Counter. Unsigned 32-bit, most significant byte first
+  10      1     Throttle. Signed two's-complement, -100 through +100
+  11      1     Steering. Signed two's-complement, -100 through +100
+
+  Opcode        Direction       Session ID       Counter          Axes
+  0 STOP        Tablet to car   Active ID        Sequence         0, 0
+  1 DRIVE       Tablet to car   Active ID        Sequence         Signed values
+  2 HELLO       Tablet to car   0                Random nonce     0, 0
+  3 CHALLENGE   Car to tablet   Nonzero ID       Echoed nonce     0, 0
+  4 ARM         Tablet to car   Challenged ID    Echoed nonce     0, 0
+  5 ARMED       Car to tablet   Armed ID         Echoed nonce     0, 0
+
+Reject packets of any other size, version, opcode or axis range. Accept only
+CHALLENGE and ARMED on the client, in the expected handshake state and from
+192.168.4.1:4210 on the selected Wi-Fi network. Match the nonce and require a
+nonzero CHALLENGE ID. For ARMED match both the nonce and challenged ID. Session
+IDs and nonces are ephemeral. The passphrase gates Wi-Fi access. The protocol
+contains no per-packet cryptographic authentication.
+
+Example exchange. Session 0x12345678 and nonce 0xA1B2C3D4 are illustrative.
+
+  HELLO                          01 02 00 00 00 00 A1 B2 C3 D4 00 00
+  CHALLENGE                      01 03 12 34 56 78 A1 B2 C3 D4 00 00
+  ARM                            01 04 12 34 56 78 A1 B2 C3 D4 00 00
+  ARMED                          01 05 12 34 56 78 A1 B2 C3 D4 00 00
+  STOP, seq 1                    01 00 12 34 56 78 00 00 00 01 00 00
+  DRIVE forward +50, seq 2       01 01 12 34 56 78 00 00 00 02 32 00
+  DRIVE reverse -100, seq 3      01 01 12 34 56 78 00 00 00 03 9C 00
+  DRIVE pivot right +100, seq 4  01 01 12 34 56 78 00 00 00 04 00 64
+  DRIVE pivot left -50, seq 5    01 01 12 34 56 78 00 00 00 05 00 CE
+  STOP on release, seq 6         01 00 12 34 56 78 00 00 00 06 00 00
+
+Kotlin codec notes. Use UInt for session IDs, nonce and sequence. Write the
+32-bit fields explicitly using shifts of 24, 16, 8 and 0 and toByte(). For
+decoding use byte.toInt() and 0xFF before shifting into unsigned fields. For
+axes use byte.toInt() directly and validate before encoding with toByte().
+Use a wire-code field on an opcode enum. Check packet length before indexing.
+
+  fun putU32(bytes: ByteArray, offset: Int, value: UInt) {
+      for (index in 0..3) {
+          bytes[offset + index] = (value shr (24 - index * 8)).toByte()
+      }
+  }
+
+  fun getU32(bytes: ByteArray, offset: Int): UInt {
+      var value = 0u
+      for (index in 0..3) {
+          value = (value shl 8) or (bytes[offset + index].toInt() and 0xFF).toUInt()
+      }
+      return value
+  }
+
+4. Session state and sending behavior
+
+Use one socket and one local source port for HELLO, ARM and every movement
+command in a session. Keep the handshake nonce and session ID in memory only.
+
+  a. Once the selected Wi-Fi network is ready, generate a random 32-bit nonce
+     with Android SecureRandom.nextInt().toUInt(). Send HELLO.
+  b. On a matching CHALLENGE, store its ID and send ARM immediately.
+  c. On matching ARMED, clear held input, block old gestures and send STOP with
+     sequence 1 immediately. The car starts its 250 ms deadline when it accepts
+     ARM, so start the idle stream without waiting for a user gesture.
+  d. As a best-effort UDP bootstrap, repeat the exact STOP/1 datagram at the
+     next two 20 ms ticks before sending higher sequence numbers. Keep
+     movement disabled during this brief burst. Unlock movement after the
+     burst, with a new pointer-down required. If all STOP/1 copies are lost,
+     higher sequences will be rejected. Recover by establishing a new session.
+  e. Allocate a new monotonic sequence for every new STOP or DRIVE, including
+     periodic idle STOP. Increment as UInt and allow natural wrap through zero.
+     The receiver accepts a delta from 1 through 0x7FFFFFFF in unsigned modular
+     arithmetic. Duplicate, older and exactly half-range offsets are rejected.
+  f. Send the latest full state every 20 ms. Also send immediately on press,
+     release and cancellation. Send STOP while idle. Each datagram represents
+     current input, so send a single current snapshot after a scheduler stall
+     and skip missed ticks. Keep at most the latest axes, rather than enqueueing
+     joystick positions. One serialized writer assigns all movement sequences
+     and owns the socket send path.
+
+A pending challenge lasts 2 seconds from creation. A same-socket HELLO retry
+with the same nonce returns the same challenge without extending its expiry.
+A different nonce from the same endpoint replaces its pending challenge.
+Other endpoints are ignored while a challenge is pending. Accepting ARM starts
+an exclusive session. The car can answer duplicate ARM for that same endpoint,
+ID and nonce, without changing the sequence or extending the deadline.
+
+Use a monotonic clock for handshake retry and send scheduling. A workable
+client starting policy is HELLO retry every 100 ms for 1 second, with the same
+nonce and socket. Once challenged, retry the same ARM every 40 ms for up to
+200 ms while waiting for ARMED. Start a fresh attempt with a new nonce and
+socket after releasing the old one and allowing the old session or challenge
+to expire. Space retries or expose Retry to the user. Each attempt must have
+one owner, with late events from old attempts ignored.
+
+After 250 ms without a fresh valid STOP or DRIVE, the car stops and clears the
+active session. It checks the deadline before processing more datagrams.
+An accepted STOP immediately clears any pending DRIVE and writes the stop
+state. DRIVE processing keeps the latest accepted axes while the socket queue
+drains. Firmware processes at most 16 datagrams per loop pass. Late movement
+packets cannot revive an expired session.
+
+Movement packets have no acknowledgements. Successful local sends and Android
+Wi-Fi availability do not prove the car received commands, and the app cannot
+display confirmed motor state. As an optional client liveness check, send
+occasional duplicate ARM with the active session tuple and look for ARMED.
+For example, allow one outstanding probe every 150 ms and reset the connection
+after two consecutive unanswered probes. This is a best-effort session check
+with no per-probe correlation or proof that a movement command arrived.
+Without probes the UI should offer an explicit Reconnect action even when
+Android still reports Wi-Fi connected, since the firmware may have expired or
+rebooted. Any reconnect must start stopped and wait for a fresh press.
+
+5. Android networking and lifecycle
+
+Use API 29 as the proposed minimum for in-app Wi-Fi requests. Add the normal
+INTERNET, ACCESS_NETWORK_STATE and CHANGE_NETWORK_STATE permissions. For Wi-Fi
+management also declare ACCESS_WIFI_STATE and request NEARBY_WIFI_DEVICES at
+runtime on API 33+ when required by the connection APIs. Use neverForLocation
+if the app uses no Wi-Fi data to derive location. Declare ACCESS_FINE_LOCATION
+with maxSdkVersion=32 for older devices and request it as required by the OS.
+Handle disabled Wi-Fi, denied permissions, user-cancelled network selection,
+wrong passphrase and no matching network with distinct status messages when
+the platform gives enough information.
+
+On Connect, while the app is in the foreground, build a WifiNetworkSpecifier
+with setSsid("RobotCar") and setWpa2Passphrase(passphrase). Make a NetworkRequest
+with TRANSPORT_WIFI, remove NET_CAPABILITY_INTERNET, and attach the specifier.
+Call ConnectivityManager.requestNetwork with a callback and finite request
+timeout. Keep the request active while controlling the car. In onAvailable,
+use the returned Network even when the default active network is mobile or
+another Wi-Fi network. Handle onLost for that exact Network and onUnavailable
+for the active request.
+
+  val endpoint = InetSocketAddress("192.168.4.1", 4210)
+  val socket = DatagramSocket() // Allocates one ephemeral local source port.
+  try {
+      network.bindSocket(socket) // Call while the UDP socket is unconnected.
+      socket.connect(endpoint)
+      socket.soTimeout = 100
+  } catch (error: Exception) {
+      socket.close()
+      throw error
+  }
+
+Run socket work off the UI thread. A connected DatagramSocket keeps the remote
+endpoint fixed. Use a receive worker with a buffer of at least 13 bytes so a
+truncated oversized datagram cannot masquerade as a 12-byte reply. When reusing
+a DatagramPacket, reset its length to full capacity before every receive. Pass
+only the actual received bytes to the codec. Keep the receive worker separate
+from the serialized writer and 20 ms ticker. Socket close should unblock
+receive. Use per-socket network binding so unrelated app traffic keeps its
+normal route.
+
+If manual Wi-Fi join is provided, send the user to Wi-Fi settings and let them
+join RobotCar despite the lack of Internet. Select the connected Wi-Fi Network
+whose link has a route to 192.168.4.1 on the robot subnet, then bind the socket
+to that Network. Handshake is the endpoint check. Never silently fall back to
+sending through a different default network.
+
+Android 16 has opt-in testing for local network protections. For a later
+build targeting Android 17 (API 37) or higher, compile against API 37 or higher,
+declare and request ACCESS_LOCAL_NETWORK at runtime on Android 17+ and handle
+a denial before trying UDP. Keep the target SDK a deliberate build choice.
+Official references for these APIs and permissions appear in section 9.
+
+When touch is cancelled, the controller view loses focus or the app goes to
+background, clear motion and invalidate held gestures immediately. On explicit
+Disconnect or lifecycle exit, try one fresh STOP before closing, stop the
+ticker, close the socket, cancel workers and unregister the network callback
+exactly once. If the network is already gone, clear local state and rely on
+the car's deadline. Gate cleanup by connection generation so stale callbacks
+cannot close a newer connection. On returning to foreground or reconnecting,
+require a new handshake if the session was closed, and always require a new
+pointer-down. Never save held input through Activity recreation.
+
+6. Control screen and code boundaries
+
+Provide connection status, a Connect/Disconnect or Retry action, a passphrase
+input for setup and a large Up/Down/Left/Right hold-to-move pad. A visible Stop
+button clears any held direction. Begin with full axis values (+/-100) and
+treat neutral as STOP. Show movement controls as disabled during connection
+and STOP/1 bootstrap. Label directions for accessibility, but avoid a
+click-to-toggle movement action.
+
+For a first implementation, let exactly one pointer own movement. On down,
+capture its pointer ID and dispatch one direction. On up, cancel, or drag
+outside that button, send STOP and require a new down. Ignore secondary
+touches. A release event must be processed on the serialized writer before
+any subsequent periodic command, which must read the updated neutral state.
+Use a foreground lifecycle independent of device orientation changes. Prefer
+larger touch targets and clear pressed/disabled states for a tablet layout.
+
+Suggested source layout:
+
+  android-controller/
+    settings.gradle.kts
+    build.gradle.kts
+    gradle/libs.versions.toml
+    gradle/wrapper/gradle-wrapper.properties
+    androidApp/
+      build.gradle.kts
+      src/main/AndroidManifest.xml
+      src/main/kotlin/.../MainActivity.kt
+      src/main/res/layout/activity_main.xml
+    shared/
+      build.gradle.kts
+      src/commonMain/kotlin/.../PacketCodec.kt
+      src/commonMain/kotlin/.../ControllerSession.kt
+      src/commonTest/kotlin/.../PacketCodecTest.kt
+      src/commonTest/kotlin/.../ControllerSessionTest.kt
+      src/androidMain/kotlin/.../RobotWifiConnection.kt
+      src/androidMain/kotlin/.../UdpTransport.kt
+
+The shared engine can take an injected monotonic clock, nonce supplier and
+transport effect interface, or emit commands from state transitions. This
+allows deterministic tests without Android or real sockets. The Android
+adapter handles network callbacks, timed work, transmission and teardown.
+Keep error details available to the screen and avoid per-packet logging.
+
+7. Build setup
+
+Create android-controller/ at the repository root as a separate Gradle project.
+Use Android Studio with JDK 17, Android SDK Platform 36, SDK Build Tools, and
+SDK Platform-Tools. A compatible proposed baseline for the first APK is
+AGP 9.1.0, Gradle wrapper 9.3.1, Kotlin Multiplatform 2.4.10, compileSdk 36,
+targetSdk 36 and minSdk 29. Select an Android Studio release that supports
+the chosen AGP. Pin versions in the version catalog and commit the wrapper
+files. Let Android Studio supply local.properties or set ANDROID_HOME on the
+build machine. Keep local.properties outside source control.
+
+Configure google(), mavenCentral() and gradlePluginPortal() in plugin
+management, and google() plus mavenCentral() for library dependencies.
+Include :androidApp and :shared in settings.gradle.kts. For a build with no
+extra UI dependencies, use Android framework Views and a platform Activity.
+
+  :androidApp applies com.android.application at the chosen AGP version.
+    Use built-in Kotlin from AGP 9. Set namespace and applicationId, for
+    example nz.robotcar.controller, and declare the launcher Activity.
+    Set compileSdk = 36, targetSdk = 36, minSdk = 29, versionCode = 1 and
+    versionName = "0.1.0". Depend on implementation(project(":shared")).
+  :shared applies org.jetbrains.kotlin.multiplatform at the chosen Kotlin
+    version and com.android.kotlin.multiplatform.library at the AGP version.
+    In kotlin { android { ... } }, set a library namespace, compileSdk = 36
+    and minSdk = 29. Add jvm() for host tests and a commonTest dependency on
+    kotlin("test"). Use JVM target 17 consistently where configured.
+  The application module uses Android build types for debug/release. Keep
+    Android and JVM targets under the shared module and platform launchers
+    in their own modules if additional platforms are added.
+
+From android-controller/, after creating the wrapper and modules:
+
+  ./gradlew :shared:jvmTest :androidApp:assembleDebug
+  adb devices
+  ./gradlew :androidApp:installDebug
+
+The debug APK is androidApp/build/outputs/apk/debug/androidApp-debug.apk under
+the app project. Gradle installDebug uses the connected, authorized tablet.
+Local debug builds use the Android debug key. For distribution, configure
+release signing separately and run :androidApp:assembleRelease for an APK or
+:androidApp:bundleRelease for an Android App Bundle. Store signing credentials
+outside source control. The Android project and APK are future deliverables.
+
+8. Acceptance tests and bench checks
+
+Firmware host suite from firmware/:
+
+  c++ -std=c++11 -Wall -Wextra -Werror -Iinclude test/host/control_session.cpp \
+      -o /tmp/robot-car-control-test
+  /tmp/robot-car-control-test
+
+The firmware build and software tests previously verified decoding, unsigned
+sequence rollover, rejection of duplicate and stale packets, immediate STOP
+with mocked motor outputs, and timeout even with queued movement. No physical
+board was detected during that run.
+
+App host tests:
+  - Round-trip the sample packets byte for byte, including negative axes and
+    high-bit nonces. Reject wrong lengths, versions, opcodes and axes.
+  - Ignore wrong endpoint, nonce or ID and unsolicited handshake replies.
+    Verify retries reuse the same nonce/socket and old attempts cannot arm.
+  - Verify STOP/1 is the first movement command. Drive requires fresh input.
+    Verify 20 ms idle and held-state sends, immediate release/cancel STOP,
+    skipped ticks after a stall, and 0xFFFFFFFF to 0 sequence rollover.
+  - Simulate lost CHALLENGE/ARMED and lost first STOP/1. Simulate firmware
+    expiry, late callbacks and reconnect. Verify no retained motion state.
+
+Wheels-lifted bench test before driving on the floor:
+  - Flash the car and confirm startup at rest. Join the hotspot and verify the
+    UDP endpoint and session message in serial. Remain idle after connecting.
+  - Test each direction and verify it matches the on-screen label. Release,
+    drag out, trigger touch cancellation, and press Stop. Check both sides stop.
+  - While holding motion, turn off tablet Wi-Fi or disconnect abruptly. Car
+    outputs should stop by the 250 ms command deadline and reject old session
+    packets. Then restore Wi-Fi and reconnect with the old touch still held.
+    Movement requires a new press. Also test screen lock and app backgrounding.
+  - Try a second tablet during an active session. It must be unable to issue
+    movement. Test with cellular or another Internet-capable network present
+    to confirm routing stays on the robot Wi-Fi.
+  - Verify a denied permission, wrong password, firmware reboot and hotspot
+    out of range give a recoverable status with movement disabled.
+
+9. Official Android and Kotlin references
+
+Android KMP library plugin
+  https://developer.android.com/kotlin/multiplatform/plugin
+AGP built-in Kotlin
+  https://developer.android.com/build/migrate-to-built-in-kotlin
+AGP 9.1 compatibility
+  https://developer.android.com/build/releases/agp-9-1-0-release-notes
+Kotlin Multiplatform toolchain compatibility
+  https://kotlinlang.org/docs/multiplatform/multiplatform-compatibility-guide.html
+Wi-Fi network requests for local devices
+  https://developer.android.com/develop/connectivity/wifi/wifi-bootstrap
+Network binding for UDP sockets
+  https://developer.android.com/reference/android/net/Network
+Wi-Fi permissions
+  https://developer.android.com/develop/connectivity/wifi/wifi-permissions
+Android local network permissions
+  https://developer.android.com/privacy-and-security/local-network-permission
