@@ -1,40 +1,53 @@
 #include <Arduino.h>
 #include <WiFi.h>
-#include <WebServer.h>
-#include <DNSServer.h>
-#include <SPIFFS.h>
-#include "UltrasonicSensor.h"
+#include <esp_arduino_version.h>
+#if ESP_ARDUINO_VERSION_MAJOR >= 3
+#include <esp_random.h>
+#else
+#include <esp_system.h>
+#endif
+#include <lwip/sockets.h>
 
-// ===== PIN DEFINITIONS =====
+#include "ControlSession.h"
+
+namespace
+{
+using namespace RobotControl;
+
 const int PWMA = 12;
 const int AIN2 = 14;
 const int AIN1 = 27;
 const int BIN1 = 26;
 const int BIN2 = 25;
 const int PWMB = 33;
-const int ECHO_PIN = 22;
-const int TRIG_PIN = 23;
-const int freq = 5000;
-const int resolution = 8;
-
-WebServer server(80);
-DNSServer dnsServer;
+constexpr int pwmFrequency = 5000;
+constexpr int pwmResolution = 8;
+constexpr int forwardReverseMax = 225;
+constexpr int turningMax = 200;
 
 const char *controlApSsid = "RobotCar";
-const char *controlApPassword = "password";
-const char *controlHostName = "robot.car";
-const byte dnsPort = 53;
-const unsigned long motorCommandTimeoutMs = 350;
+constexpr char controlApPassword[] = "password";
+static_assert(sizeof(controlApPassword) >= 9 && sizeof(controlApPassword) <= 64,
+              "RobotCar AP password must be 8 to 63 characters");
+const IPAddress controlApIp(192, 168, 4, 1);
+const IPAddress controlApSubnet(255, 255, 255, 0);
+constexpr uint16_t controlPort = 4210;
+constexpr int packetsPerLoop = 16;
 
-bool motorsActive = false;
-unsigned long lastMotorCommandAt = 0;
-UltrasonicSensor ultrasonicSensor(TRIG_PIN, ECHO_PIN);
+ControlSession controlSession(esp_random);
+int controlSocket = -1;
+Packet latestDrive{};
+bool drivePending = false;
 
-// ===== MOVEMENT FUNCTIONS =====
-void markMotorCommand()
+void writeMotorSpeed(int speed)
 {
-    motorsActive = true;
-    lastMotorCommandAt = millis();
+#if ESP_ARDUINO_VERSION_MAJOR >= 3
+    ledcWriteChannel(0, speed);
+    ledcWriteChannel(1, speed);
+#else
+    ledcWrite(0, speed);
+    ledcWrite(1, speed);
+#endif
 }
 
 void stopMotors()
@@ -43,9 +56,7 @@ void stopMotors()
     digitalWrite(AIN2, LOW);
     digitalWrite(BIN1, LOW);
     digitalWrite(BIN2, LOW);
-    ledcWrite(0, 0);
-    ledcWrite(1, 0);
-    motorsActive = false;
+    writeMotorSpeed(0);
 }
 
 void moveForward(int speed)
@@ -54,9 +65,7 @@ void moveForward(int speed)
     digitalWrite(AIN2, LOW);
     digitalWrite(BIN1, LOW);
     digitalWrite(BIN2, HIGH);
-    ledcWrite(0, speed);
-    ledcWrite(1, speed);
-    markMotorCommand();
+    writeMotorSpeed(speed);
 }
 
 void moveBackward(int speed)
@@ -65,9 +74,7 @@ void moveBackward(int speed)
     digitalWrite(AIN2, HIGH);
     digitalWrite(BIN1, HIGH);
     digitalWrite(BIN2, LOW);
-    ledcWrite(0, speed);
-    ledcWrite(1, speed);
-    markMotorCommand();
+    writeMotorSpeed(speed);
 }
 
 void left(int speed)
@@ -76,9 +83,7 @@ void left(int speed)
     digitalWrite(AIN2, LOW);
     digitalWrite(BIN1, HIGH);
     digitalWrite(BIN2, LOW);
-    ledcWrite(0, speed);
-    ledcWrite(1, speed);
-    markMotorCommand();
+    writeMotorSpeed(speed);
 }
 
 void right(int speed)
@@ -87,216 +92,161 @@ void right(int speed)
     digitalWrite(AIN2, HIGH);
     digitalWrite(BIN1, LOW);
     digitalWrite(BIN2, HIGH);
-    ledcWrite(0, speed);
-    ledcWrite(1, speed);
-    markMotorCommand();
+    writeMotorSpeed(speed);
 }
 
-void enforceMotorTimeout()
+void applyDrive(const Packet &packet)
 {
-    if (motorsActive && millis() - lastMotorCommandAt > motorCommandTimeoutMs)
-    {
+    // Preserve the existing pivot turns when steering is requested.
+    if (packet.steering > 0)
+        right(packet.steering * turningMax / 100);
+    else if (packet.steering < 0)
+        left(-packet.steering * turningMax / 100);
+    else if (packet.throttle > 0)
+        moveForward(packet.throttle * forwardReverseMax / 100);
+    else if (packet.throttle < 0)
+        moveBackward(-packet.throttle * forwardReverseMax / 100);
+    else
         stopMotors();
-        Serial.println("Motor command timed out; stopping.");
+}
+
+void checkTimeout(uint32_t now)
+{
+    if (controlSession.expire(now))
+    {
+        drivePending = false;
+        stopMotors();
+        Serial.println("Motor command timed out. Session cleared.");
     }
 }
 
-void addCorsHeaders()
+void handleDatagram(const Packet &packet, const sockaddr_in &sender, uint32_t now)
 {
-    server.sendHeader("Access-Control-Allow-Origin", "*");
-    server.sendHeader("Access-Control-Allow-Methods", "GET,POST,OPTIONS");
-    server.sendHeader("Access-Control-Allow-Headers", "Content-Type");
-}
-
-void sendText(int statusCode, const String &message)
-{
-    addCorsHeaders();
-    server.send(statusCode, "text/plain", message);
-}
-
-String getContentType(const String &path)
-{
-    if (path.endsWith(".html"))
+    const Result result = controlSession.handle(packet, {sender.sin_addr.s_addr, sender.sin_port}, now);
+    switch (result.action)
     {
-        return "text/html";
-    }
-
-    if (path.endsWith(".css"))
-    {
-        return "text/css";
-    }
-
-    if (path.endsWith(".js"))
-    {
-        return "application/javascript";
-    }
-
-    if (path.endsWith(".svg"))
-    {
-        return "image/svg+xml";
-    }
-
-    if (path.endsWith(".json"))
-    {
-        return "application/json";
-    }
-
-    if (path.endsWith(".ico"))
-    {
-        return "image/x-icon";
-    }
-
-    return "text/plain";
-}
-
-bool serveStaticFile(String path)
-{
-    if (path.endsWith("/"))
-    {
-        path += "index.html";
-    }
-
-    if (!SPIFFS.exists(path))
-    {
-        return false;
-    }
-
-    File file = SPIFFS.open(path, "r");
-
-    if (!file)
-    {
-        return false;
-    }
-
-    addCorsHeaders();
-    server.streamFile(file, getContentType(path));
-    file.close();
-    return true;
-}
-
-String htmlEscape(const String &value)
-{
-    String escaped = value;
-    escaped.replace("&", "&amp;");
-    escaped.replace("<", "&lt;");
-    escaped.replace(">", "&gt;");
-    escaped.replace("\"", "&quot;");
-    escaped.replace("'", "&#39;");
-    return escaped;
-}
-
-void handleRoot()
-{
-    if (serveStaticFile("/index.html"))
-    {
+    case Action::Ignore:
         return;
+    case Action::Stop:
+        drivePending = false;
+        stopMotors();
+        return;
+    case Action::Drive:
+        latestDrive = packet;
+        drivePending = true;
+        return;
+    case Action::Arm:
+        stopMotors();
+        Serial.println("UDP controller session established.");
+        break;
+    case Action::Challenge:
+    case Action::RepeatArmed:
+        break;
     }
 
-    String status = "RobotCar access point: " + htmlEscape(String(controlApSsid)) + "\n";
-    status += "IP: " + WiFi.softAPIP().toString() + "\n";
-    status += "Control app: http://" + String(controlHostName) + "\n";
-    sendText(200, status);
+    const Opcode reply = result.action == Action::Challenge ? Opcode::Challenge : Opcode::Armed;
+    uint8_t bytes[packetSize];
+    encodeReply(bytes, reply, result.sessionId, packet.counter);
+    sendto(controlSocket, bytes, sizeof(bytes), MSG_DONTWAIT,
+           reinterpret_cast<const sockaddr *>(&sender), sizeof(sender));
 }
 
-void startControlAccessPoint()
+bool startControlAccessPoint()
 {
-    WiFi.mode(WIFI_AP);
-    WiFi.softAPsetHostname(controlHostName);
-    bool started = WiFi.softAP(controlApSsid, controlApPassword);
-    dnsServer.start(dnsPort, controlHostName, WiFi.softAPIP());
+    if (!WiFi.mode(WIFI_AP) ||
+        !WiFi.softAPConfig(controlApIp, controlApIp, controlApSubnet) ||
+        !WiFi.softAP(controlApSsid, controlApPassword))
+    {
+        Serial.println("RobotCar access point setup failed.");
+        return false;
+    }
 
-    Serial.print("Control AP ");
-    Serial.println(started ? "started." : "failed to start.");
-    Serial.print("SSID: ");
-    Serial.println(controlApSsid);
-    Serial.print("Password: ");
-    Serial.println(controlApPassword);
-    Serial.print("IP control app: http://");
-    Serial.println(WiFi.softAPIP());
-    Serial.print("Named control app: http://");
-    Serial.println(controlHostName);
+    controlSocket = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (controlSocket >= 0)
+    {
+        sockaddr_in local{};
+        local.sin_family = AF_INET;
+        local.sin_port = htons(controlPort);
+        local.sin_addr.s_addr = uint32_t(controlApIp);
+        if (bind(controlSocket, reinterpret_cast<const sockaddr *>(&local), sizeof(local)) == 0)
+        {
+            Serial.printf("RobotCar UDP listening at %s:%u\n", WiFi.softAPIP().toString().c_str(),
+                          unsigned(controlPort));
+            return true;
+        }
+        close(controlSocket);
+        controlSocket = -1;
+    }
+
+    Serial.println("RobotCar UDP bind failed.");
+    return false;
 }
-
-void setupRoutes()
-{
-    server.on("/", HTTP_GET, handleRoot);
-    server.on("/status", HTTP_GET, []()
-              {
-                  String status = "RobotCar access point: " + htmlEscape(String(controlApSsid)) + "\n";
-                  status += "IP: " + WiFi.softAPIP().toString() + "\n";
-                  status += "Control app: http://" + String(controlHostName) + "\n";
-                  sendText(200, status); });
-    server.onNotFound([]()
-                      {
-                          if (server.method() == HTTP_OPTIONS)
-                          {
-                              sendText(204, "");
-                              return;
-                          }
-
-                          if (serveStaticFile(server.uri()))
-                          {
-                              return;
-                          }
-
-                          sendText(404, "Not found"); });
-
-    server.on("/f", []()
-              {
-                moveForward(225);
-                sendText(200, "OK"); });
-    server.on("/b", []()
-              {
-                  moveBackward(225);
-                  sendText(200, "OK"); });
-    server.on("/l", []()
-              {
-                  left(200);
-                  sendText(200, "OK"); });
-    server.on("/r", []()
-              {
-                  right(200);
-                  sendText(200, "OK"); });
-    server.on("/s", []()
-              {
-                  stopMotors();
-                  sendText(200, "OK"); });
 }
 
 void setup()
 {
     Serial.begin(115200);
-    ledcSetup(0, freq, resolution);
-    ledcSetup(1, freq, resolution);
-    ledcAttachPin(PWMA, 0);
-    ledcAttachPin(PWMB, 1);
     pinMode(AIN1, OUTPUT);
     pinMode(AIN2, OUTPUT);
     pinMode(BIN1, OUTPUT);
     pinMode(BIN2, OUTPUT);
-    ultrasonicSensor.begin();
+#if ESP_ARDUINO_VERSION_MAJOR >= 3
+    const bool pwmAReady = ledcAttachChannel(PWMA, pwmFrequency, pwmResolution, 0);
+    const bool pwmBReady = ledcAttachChannel(PWMB, pwmFrequency, pwmResolution, 1);
+#else
+    const bool pwmAReady = ledcSetup(0, pwmFrequency, pwmResolution) > 0;
+    const bool pwmBReady = ledcSetup(1, pwmFrequency, pwmResolution) > 0;
+    ledcAttachPin(PWMA, 0);
+    ledcAttachPin(PWMB, 1);
+#endif
     stopMotors();
 
-    if (SPIFFS.begin(true))
+    if (!pwmAReady || !pwmBReady)
     {
-        Serial.println("SPIFFS mounted. Frontend files are available.");
+        Serial.println("Motor PWM setup failed.");
+        return;
     }
-    else
+    if (!startControlAccessPoint())
     {
-        Serial.println("SPIFFS mount failed. Frontend files will not be served.");
+        WiFi.mode(WIFI_OFF);
     }
-
-    startControlAccessPoint();
-
-    setupRoutes();
-    server.begin();
-    Serial.println("HTTP server started on port 80.");
 }
 
 void loop()
 {
-    dnsServer.processNextRequest();
-    server.handleClient();
-    enforceMotorTimeout();
-    ultrasonicSensor.printProximityScore();
+    checkTimeout(millis());
+    if (controlSocket < 0)
+    {
+        return;
+    }
+
+    for (int i = 0; i < packetsPerLoop; ++i)
+    {
+        // The extra byte makes a truncated oversized datagram fail the length check.
+        uint8_t bytes[packetSize + 1];
+        sockaddr_in sender{};
+        socklen_t senderSize = sizeof(sender);
+        const int size = recvfrom(controlSocket, bytes, sizeof(bytes), MSG_DONTWAIT,
+                                  reinterpret_cast<sockaddr *>(&sender), &senderSize);
+        const int receiveError = size < 0 ? errno : 0;
+        const uint32_t now = millis();
+        checkTimeout(now);
+
+        if (size < 0)
+        {
+            // Apply only the latest DRIVE once the receive queue has been drained.
+            if (drivePending && (receiveError == EAGAIN || receiveError == EWOULDBLOCK))
+            {
+                drivePending = false;
+                applyDrive(latestDrive);
+            }
+            return;
+        }
+
+        Packet packet{};
+        if (decode(bytes, size, packet))
+        {
+            handleDatagram(packet, sender, now);
+        }
+    }
 }
