@@ -1,9 +1,6 @@
 # Wi-Fi Robot Car
 
-An ESP32 robot car that accepts movement commands from an Android tablet over
-UDP. The tablet joins the car's password-protected `RobotCar` hotspot and sends
-commands to `192.168.4.1:4210`. The firmware accepts one controller at a time
-and stops both motors after 250 ms without a fresh command.
+An ESP32 robot car that accepts movement commands from an Android App
 
 ## Firmware
 
@@ -46,7 +43,4 @@ controller. It includes the hardware setup and a wheels-lifted bench test.
 The motor driver and ESP32 share a common ground. Power the motors separately
 from the ESP32 logic supply.
 
-## Contributors
 
-- Hemish — ESP32 firmware and controller software
-- Harmish — motor wiring, power setup, and hardware debugging
